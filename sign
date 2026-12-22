@@ -9,13 +9,13 @@ Writes <pdf>-signed.pdf.
   --pick  when several matches, use the Nth (1-based, as listed); default = the last one
 No match -> bottom-right of the last page (or the given page), same free-space rule.
 """
-import argparse, csv, io, math, re, subprocess, sys, tempfile
+import argparse, csv, io, math, os, re, subprocess, sys, tempfile
 from pathlib import Path
 from pypdf import PdfReader, PdfWriter, Transformation
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
 
-SIG = Path.home() / ".config/sign/signature.png"
+SIG = Path(os.environ.get("SIGN_SIGNATURE") or Path.home() / ".config/sign/signature.png")  # env override is for the tests
 WIDTHS = (150, 120, 90)  # points, tried in order; shrinks only when 150 does not fit
 GAP, PAD, STEP, DPI = 6, 3, 6, 200  # gap under keyword / clearance around text / search grid (pt) / OCR dpi
 KEYWORD = re.compile(r"^(signature|signatures|signed|sign|sign[ée]e?s?|signataire|approuv[ée]e?s?)$", re.I)
