@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""sign <pdf> [page] [--pick N]
+
+OCRs the PDF (offline, tesseract eng+fra), finds words like "signature"/"signé"/"sign"/"approuvé"
+and stamps ~/.config/sign/signature.png just below the match, never over other text:
+it slides to the nearest free spot, shrinks if needed, and refuses if nothing fits.
+Writes <pdf>-signed.pdf.
+  page    only look at this page (1-based); default = all pages
+  --pick  when several matches, use the Nth (1-based, as listed); default = the last one
+No match -> bottom-right of the last page (or the given page), same free-space rule.
+"""
+import argparse, csv, io, math, re, subprocess, sys, tempfile
+from pathlib import Path
+from pypdf import PdfReader, PdfWriter, Transformation
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+
+SIG = Path.home() / ".config/sign/signature.png"
+WIDTHS = (150, 120, 90)  # points, tried in order; shrinks only when 150 does not fit
+GAP, PAD, STEP, DPI = 6, 3, 6, 200  # gap under keyword / clearance around text / search grid (pt) / OCR dpi
+KEYWORD = re.compile(r"^(signature|signatures|signed|sign|sign[ée]e?s?|signataire|approuv[ée]e?s?)$", re.I)
+
+
+def ocr_page(pdf, p):
+    """-> (matches [(x_left, line_bottom, line_text)], text boxes [(l, t, r, b)]), points, origin top-left, as displayed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / "p"
+        subprocess.run(["pdftoppm", "-r", str(DPI), "-f", str(p), "-l", str(p), "-png", "-singlefile", str(pdf), str(base)], check=True)
+        tsv = subprocess.run(["tesseract", f"{base}.png", "stdout", "-l", "eng+fra", "tsv"], check=True, capture_output=True, text=True).stdout
+    words = [r for r in csv.DictReader(io.StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE) if r["level"] == "5" and r["text"].strip()]
+    k = 72 / DPI
+    # underscores/dots/dashes are signature lines to sign on, not text to avoid
+    boxes = [(int(w["left"]) * k, int(w["top"]) * k, (int(w["left"]) + int(w["width"])) * k, (int(w["top"]) + int(w["height"])) * k)
+             for w in words if re.search(r"\w", w["text"])]
+    lines = {}
+    for w in words:
+        lines.setdefault((w["block_num"], w["par_num"], w["line_num"]), []).append(w)
+    matches = []
+    for ws in lines.values():
+        text = " ".join(w["text"] for w in ws)
+        bottom = max(int(w["top"]) + int(w["height"]) for w in ws) * k
+        matches += [(int(w["left"]) * k, bottom, text) for w in ws if KEYWORD.match(w["text"].strip(".,:;()[]_"))]
+    return matches, boxes
+
+
+def free_spot(ax, ay, w, h, pw, ph, boxes):
+    """Nearest (x, y_top) to the anchor where a w*h rect touches no text box, else None. Moving up costs 3x."""
+    cands = []
+    for iy in range(0, int(ph - h) + 1, STEP):
+        for ix in range(0, int(pw - w) + 1, STEP):
+            cands.append((math.hypot(ix - ax, (iy - ay) * (3 if iy < ay else 1)), ix, iy))
+    cands.sort()
+    for _, x, y in cands:
+        if not any(x - PAD < r and x + w + PAD > l and y - PAD < b and y + h + PAD > t for l, t, r, b in boxes):
+            return x, y
+    return None
+
+
+ap = argparse.ArgumentParser(usage="sign <pdf> [page] [--pick N]")
+ap.add_argument("pdf")
+ap.add_argument("page", nargs="?", type=int)
+ap.add_argument("--pick", type=int)
+a = ap.parse_args()
+
+src = Path(a.pdf)
+if not src.is_file():
+    sys.exit(f"not found: {src}")
+if not SIG.is_file():
+    sys.exit(f"put your transparent signature PNG at {SIG}")
+reader = PdfReader(src)
+n = len(reader.pages)
+if a.page is not None and not 1 <= a.page <= n:
+    sys.exit(f"page must be 1..{n}")
+
+scanned = {p: ocr_page(src, p) for p in ([a.page] if a.page else range(1, n + 1))}
+matches = sorted(((p, x, y, t) for p, (ms, _) in scanned.items() for x, y, t in ms), key=lambda m: (m[0], m[2], m[1]))
+for i, (p, x, y, text) in enumerate(matches, 1):
+    print(f"  {i}. page {p}: {text!r}")
+if a.pick is not None and not 1 <= a.pick <= len(matches):
+    sys.exit(f"--pick must be 1..{len(matches)}" if matches else "no match to pick from")
+if matches:
+    pick = a.pick or len(matches)
+    page_no, ax, ay, _ = matches[pick - 1]
+    ay += GAP
+    print(f"-> signing under #{pick} (page {page_no})")
+else:
+    page_no, ax, ay = a.page or n, None, None
+    print(f"-> no 'signature' text found, using bottom-right of page {page_no}")
+
+writer = PdfWriter(clone_from=reader)
+page = writer.pages[page_no - 1]
+page.transfer_rotation_to_content()  # /Rotate pages: OCR coords are as displayed, so bake the rotation in first
+box = page.cropbox  # pdftoppm renders the CropBox
+left, bottom, pw, ph = float(box.left), float(box.bottom), float(box.width), float(box.height)
+
+img = ImageReader(str(SIG))
+iw, ih = img.getSize()
+for width in WIDTHS:
+    h = width * ih / iw
+    sx, sy = (pw - width - 50, ph - h - 50) if ax is None else (min(ax, pw - width), ay)
+    spot = free_spot(sx, min(sy, ph - h), width, h, pw, ph, scanned[page_no][1])
+    if spot:
+        break
+else:
+    sys.exit(f"no free space for the signature on page {page_no}; nothing written")
+if width != WIDTHS[0]:
+    print(f"   (shrunk to {width}pt to fit)")
+x, y_top = spot
+
+buf = io.BytesIO()
+c = Canvas(buf, pagesize=(width, h))
+c.drawImage(img, 0, 0, width, h, mask="auto")  # mask=auto keeps PNG transparency
+c.save()
+stamp = PdfReader(buf).pages[0]
+page.merge_transformed_page(stamp, Transformation().translate(left + x, bottom + ph - y_top - h))
+out = src.with_name(src.stem + "-signed.pdf")
+writer.write(out)
+print(out)
